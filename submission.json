@@ -1,11 +1,12 @@
 {
  "team": "smallwave",
- "design": "SNN-3x80: recurrent SNN 96-240-2, three networks of 80, weights x8",
+ "design": "SNN-FB: 3x80 recurrent SNN + filter-bank PoT net, joint integer read-out",
  "category": "one netlist: hardwired weights + flip-flops",
  "rtl": [
   "rtl/neat_decoder.v",
   "rtl/neat_neuron.v",
-  "rtl/neat_clkgate.v"
+  "rtl/neat_clkgate.v",
+  "rtl/hyb_fb.v"
  ],
  "clock_period_ns": 200,
  "utilisation_pct": 20,
@@ -13,36 +14,36 @@
   "indy_20160622_01": {
    "affine": {
     "x": [
-     7.7514431e-05,
-     7.6429976e-05
+     0.000187870783,
+     -5.6973586e-05
     ],
     "y": [
-     4.5315278e-05,
-     -0.000153066865
+     0.000156239807,
+     -0.000146657012
     ]
    }
   },
   "indy_20160630_01": {
    "affine": {
     "x": [
-     0.000440274265,
-     0.000105961616
+     0.000221797913,
+     1.0188243e-05
     ],
     "y": [
-     0.000189772647,
-     -0.000341649219
+     0.000312963766,
+     -0.000353320483
     ]
    }
   },
   "indy_20170131_02": {
    "affine": {
     "x": [
-     0.000118179258,
-     -0.000217064283
+     0.000212250543,
+     -0.00044908935
     ],
     "y": [
-     6.0075007e-05,
-     -7.436008e-06
+     0.000176045084,
+     -0.000189608617
     ]
    }
   }
@@ -51,5 +52,5 @@
   "train": "pipeline/run_pipeline.sh train {data_dir}",
   "generate": "pipeline/run_pipeline.sh generate {session}"
  },
- "notes": "Recurrent integer SNN 96-240-2: three independent networks of 80 neurons with block-diagonal recurrence, shared by the sessions and hardwired (one ROM column of sky130 drive-1 cells per neuron); input and recurrent weights rounded to multiples of 8; bias row and 3-integrator read-out per session in flip-flops, 14-bit membranes, output high-pass shift 11. Built on the challenge baseline (Apache-2.0, ace3a95). The pipeline runs on one CPU thread, about 40 minutes, without a GPU (pipeline/run_pipeline.sh); it trains on the training and validation blocks and fits the read-out to the exact integer model of the circuit. The configuration port takes 420 addressed 32-bit words."
+ "notes": "Hybrid integer decoder: a recurrent SNN 96-240 (three independent networks of 80 LIF neurons, hardwired weights rounded to multiples of 8) and a filter-bank network (96 -> 20 drive channels, leaky filter cascade, 80 int8 features, power-of-two ReLU layers 80-96-48, hardwired) share the input events; both feed one integer read-out (SNN spikes through integrators with shifts 4, 6, 8; the network's last layer directly and through integrators with shifts 3 and 5) and one output high-pass (shift 11). Per session in flip-flops: the SNN bias row and the read-out bytes (492 addressed 32-bit configuration words). Built on the challenge baseline (Apache-2.0, ace3a95); the filter-bank idea and its delta-update circuit style come from J.d'Arc's GamAM-MLP entry (Apache-2.0); the code is ours. The pipeline runs on one CPU thread, without a GPU, trains on the training and validation blocks only and fits the read-out to the exact integer model of the circuit."
 }

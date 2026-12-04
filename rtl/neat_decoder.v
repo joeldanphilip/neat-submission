@@ -2,6 +2,7 @@
 `include "neat_config.vh"       // generated: NEAT_H, NEAT_V_BITS, NEAT_R, NEAT_HP, NEAT_GROUP;
                                 //            NEAT_K1(j), NEAT_K2(r), NEAT_S2(r)
 `include "neat_weights.vh"      // generated: module neat_rom, the shared weights, one ROM column per neuron
+`include "fb_weights.vh"        // generated: the fixed weights of the filter-bank network (rtl/hyb_fb.v)
 // NEAT Open Hardware Challenge: event-driven recurrent integer SNN, 96 inputs -> H LIF neurons -> R leaky integrators
 // per axis. Bit-exact with pipeline/snn_m2.py. Per bin, all adds saturating, in this order:
 //   v[j] += W1[c][j]                 for every event c of the bin, as it arrives
@@ -71,7 +72,9 @@ module neat_decoder #(
   output wire        clk_req      // 0: the clock may be stopped
 );
   localparam integer NW  = H / 4;                                 // configuration words per byte row
-  localparam integer NCW = (1 + 2 * R) * NW;                      // configuration words in all
+  localparam integer NCW = (1 + 2 * R) * NW;                      // configuration words of the spiking network
+  localparam integer NFW = 72;                                    // words of the filter network's read-out (48 x 6 bytes)
+  localparam integer NTW = NCW + NFW;                             // configuration words in all
   localparam integer NG = (H + G - 1) / G;                        // groups
   localparam [2:0] S_IDLE = 3'd0, S_BIAS = 3'd1, S_LEAK = 3'd2, S_SPK = 3'd3, S_DONE = 3'd4;
 
@@ -100,10 +103,10 @@ module neat_decoder #(
   assign cfg_ready = 1'b1;
   wire wr_clk;
   `NEAT_ICG(u_icg_wr, clk, cfg_valid, wr_clk)
-  wire [32*NCW-1:0] cfg;
+  wire [32*NTW-1:0] cfg;
   wire              cfg_hi0 = (cfg_addr[15:10] == 6'd0);
   genvar ga;
-  generate for (ga = 0; ga < NCW; ga = ga + 1) begin : g_cw
+  generate for (ga = 0; ga < NTW; ga = ga + 1) begin : g_cw
     wire wclk;
     `NEAT_ICG(u_icg_w, wr_clk, cfg_hi0 & (cfg_addr[9:0] == ga), wclk)
     reg [31:0] wq;
@@ -117,6 +120,7 @@ module neat_decoder #(
   reg           leak;               // this cycle is the leak / fire / reset cycle (every group)
   reg  [NG-1:0] rq;                 // group g adds its selected row in this cycle
   reg  [H-1:0]  spk;                // spikes of this bin that are still to be served
+  wire          fb_busy;            // the filter network still works on this bin
   wire [H-1:0]  grant   = spk & (~spk + 1'b1);                    // the lowest pending spike, one-hot
   wire          any_spk = |spk;
   assign ev_ready = (state == S_IDLE) & en_q & ~tick_q;
@@ -140,7 +144,7 @@ module neat_decoder #(
         S_IDLE: if (tick_now) begin state <= S_BIAS; bias_q <= 1'b1; end
         S_BIAS: begin state <= S_LEAK; leak <= 1'b1; end          // the bias row is added at this edge
         S_LEAK: state <= S_SPK;                                   // leak, fire and reset at this edge
-        S_SPK:  if (!any_spk) state <= S_DONE;                    // one spike per cycle (spk_take)
+        S_SPK:  if (!any_spk && !fb_busy) state <= S_DONE;        // one spike per cycle (spk_take); waits for the filter network
         S_DONE: state <= S_IDLE;
         default: state <= S_IDLE;
       endcase
@@ -267,10 +271,16 @@ module neat_decoder #(
     assign yx_r[YB*gr +: YB] = {{(YB-OB){shx[OB-1]}}, shx};
     assign yy_r[YB*gr +: YB] = {{(YB-OB){shy[OB-1]}}, shy};
   end endgenerate
+  // ------------------------------------------------------------------ the filter-bank network (rtl/hyb_fb.v)
+  // It sees the same events, starts on the same tick, and adds its read-out (u0 >>> S0) + (Z3 >>> S3) + (Z5 >>> S5)
+  // to the spiking read-out before the common high-pass. Its read-out bytes are configuration words NCW .. NTW - 1.
+  wire signed [28:0] fbx, fby;
+  hyb_fb #(.S0(`NEAT_FB_S0), .S3(`NEAT_FB_S3), .S5(`NEAT_FB_S5)) u_fb (.clk(core_clk), .reset(reset),
+    .ev_take(ev_take), .ev_ch(ev_ch), .start(tick_take), .ro_w(cfg[32*NCW +: 48*48]), .busy(fb_busy), .yx(fbx), .yy(fby));
   reg signed [YB-1:0] yx, yy;
   integer ir;
   always @* begin
-    yx = {YB{1'b0}}; yy = {YB{1'b0}};
+    yx = fbx[YB-1:0]; yy = fby[YB-1:0];
     for (ir = 0; ir < R; ir = ir + 1) begin
       yx = yx + $signed(yx_r[YB*ir +: YB]);
       yy = yy + $signed(yy_r[YB*ir +: YB]);

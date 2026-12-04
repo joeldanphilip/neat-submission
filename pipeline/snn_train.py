@@ -30,6 +30,8 @@ import torch
 import torch.nn.functional as F
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import os
+DEV = torch.device(os.environ.get("SNN_DEVICE", "cuda"))
 from snn_m2 import r2_neurobench  # noqa: E402
 
 SESSIONS = ["indy_20160622_01", "indy_20160630_01", "indy_20170131_02"]
@@ -63,6 +65,22 @@ def parse():
     ap.add_argument("--drop", type=float, default=0.1, help="dropout probability of the drive of a neuron in a bin")
     ap.add_argument("--w_init", type=float, default=40.0, help="standard deviation of the initial weights")
     ap.add_argument("--ema", type=float, default=0.99, help="decay of the moving average of the weights")
+    ap.add_argument("--chan_drop", type=float, default=0.0, help="input-channel dropout probability per chunk")
+    ap.add_argument("--rate_pen", type=float, default=0.0, help="firing-rate penalty weight")
+    ap.add_argument("--speed_w", type=float, default=0.0, help="error weight 1 + speed_w * speed / median speed, at most 4, mean 1")
+    ap.add_argument("--teacher", type=str, default="", help="npz with t0,t1,t2: out-of-fold teacher predictions for the training block (distillation)")
+    ap.add_argument("--alpha", type=float, default=0.5, help="training target = alpha * teacher + (1 - alpha) * true velocity")
+    ap.add_argument("--recency", type=float, default=0.0, help="half-life in bins: chunk starts are drawn with weight 0.5^(age/half-life)")
+    ap.add_argument("--route", type=int, default=0, help="each input channel feeds this many of the members (0: all)")
+    ap.add_argument("--block_drop", type=float, default=0.0, help="fraction of (row, 16-neuron block) pairs fixed at zero in w1 and wr")
+    ap.add_argument("--clamp_w", action="store_true", help="keep the latent weights inside the clamp range")
+    ap.add_argument("--wd", type=float, default=0.0, help="decoupled weight decay of w1 and wr, per unit of learning rate")
+    ap.add_argument("--chunks_s", default="", help="chunks of each session in a step, e.g. 14,11,8 (default: --chunks each)")
+    ap.add_argument("--aug", type=float, default=0.0, help="drift copies: each chunk and channel keeps 1-aug to 1 of its events")
+    ap.add_argument("--grid8", type=float, default=0.0, help="train on multiples of 8 (w1, wr) from this fraction of the steps")
+    ap.add_argument("--fit", choices=("train", "trainval"), default="train")
+    ap.add_argument("--eval_every", type=int, default=125)
+    ap.add_argument("--ckpt_every", type=int, default=250)
     return ap.parse_args()
 
 
@@ -79,10 +97,13 @@ class Trainer:
         self.R = self.k2.shape[1]
         self.alpha = 1.0 - 2.0 ** (-self.k2)                                  # (K, R) integrator factors
         self.cr = 2.0 ** (-(self.k2 - self.k2[:, :1]))                        # (K, R) weight of integrator r in Y
-        k1 = [int(x) for x in a.k1.split(",")]
-        self.k1 = torch.tensor([[k1[(j * len(k1)) // H] for j in range(H)]] * K, dtype=torch.float32)   # (K, H)
+        k1s = [[int(x) for x in part.split(",")] for part in a.k1.split(";")]
+        k1s = k1s * K if len(k1s) == 1 else k1s
+        assert len(k1s) == K
+        self.k1 = torch.tensor([[k1[(j * len(k1)) // H] for j in range(H)] for k1 in k1s], dtype=torch.float32)   # (K, H)
         self.inv_kd = 2.0 ** (-self.k1)                                       # (K, H)
         self.ck = 1.0 - self.inv_kd
+        self.k2, self.alpha, self.cr, self.k1, self.inv_kd, self.ck = (z.to(DEV) for z in (self.k2, self.alpha, self.cr, self.k1, self.inv_kd, self.ck))
         self.drop = torch.full((K, 1, 1, 1), a.drop)
 
         def init(seed):
@@ -94,16 +115,36 @@ class Trainer:
         w1, wr, w2 = zip(*[init(s) for s in seeds])
         self.P = {"w1": torch.stack(w1), "wr": torch.stack(wr), "w2": torch.stack(w2),
                   "bias": torch.zeros(K, nS, H), "g": torch.ones(K, nS, 2), "b": torch.zeros(K, nS, 2)}
+        self.P = {n: p.to(DEV) for n, p in self.P.items()}
         self.gen = torch.Generator().manual_seed(1000 + seeds[0])            # chunk positions and dropout masks
         # Adam state (two learning rates: the weights, and the read-out gain and offset)
         self.m = {n: torch.zeros_like(p) for n, p in self.P.items()}
         self.v = {n: torch.zeros_like(p) for n, p in self.P.items()}
         self.step_no = 0
+        self.mask = {}
+        K_, H_, I_ = self.P["w1"].shape[0], self.H, self.P["w1"].shape[1]
+        if a.route > 0 or a.block_drop > 0:
+            mi = torch.ones(K_, I_, H_); mr = torch.ones(K_, H_, H_)
+            for k in range(K_):
+                if a.route > 0:
+                    keep = torch.tensor([((c - k) % K_) < a.route for c in range(I_)])
+                    mi[k] *= keep[:, None].float()
+                if a.block_drop > 0:
+                    nb = (H_ + 15) // 16; g_ = torch.Generator().manual_seed(7000 + int(a.seeds.split(",")[k]))
+                    mi[k] *= (torch.rand(I_, nb, generator=g_) >= a.block_drop).float().repeat_interleave(16, 1)[:, :H_]
+                    mr[k] *= (torch.rand(H_, nb, generator=g_) >= a.block_drop).float().repeat_interleave(16, 1)[:, :H_]
+            self.mask = {"w1": mi.to(DEV), "wr": mr.to(DEV)}
+            for n_ in self.mask:
+                self.P[n_].mul_(self.mask[n_])
+        self.grid = False
         self.ema = {n: p.clone() for n, p in self.P.items()}
 
     def quant(self, P):
         """The weights as the circuit sees them: rounded to integers in [-WMAX, WMAX]."""
         q = lambda w: torch.round(w.clamp(-WMAX, WMAX))
+        if self.grid:
+            q8 = lambda w: torch.round(w.clamp(-120, 120) / 8) * 8
+            return q8(P["w1"]), q8(P["wr"]), q(P["w2"]), q(P["bias"])
         return q(P["w1"]), q(P["wr"]), q(P["w2"]), q(P["bias"])
 
     def filt(self, D, adjoint=False):
@@ -168,14 +209,24 @@ class Trainer:
         H, nS = self.H, self.nS
         keep = None
         if a.drop > 0:
-            keep = (torch.rand(K, B, T, H, generator=self.gen) >= self.drop).to(x.dtype) / (1 - self.drop)
+            keep = (torch.rand(K, B, T, H, generator=self.gen) >= self.drop).to(DEV).to(x.dtype) / (1 - self.drop).to(DEV)
+        if a.chan_drop > 0:
+            x = x * (torch.rand(K, B, 1, N_IN, generator=self.gen) >= a.chan_drop).to(x)
+        if a.aug > 0:
+            p = 1 - a.aug * torch.rand(K, B, 1, N_IN, generator=self.gen)
+            x = x * (torch.rand(K, B, T, N_IN, generator=self.gen) < p).to(x) / (1 - a.aug / 2)
         pred, S, VL, Y, (W1, Wr, W2s) = self.forward(P, x, sess, True, keep)
         err = pred - y
         err[:, :, :a.warm] = 0
         n = B * (T - a.warm) * 2
-        loss = (err ** 2).sum(dim=(1, 2, 3)) / n
+        ew = err
+        if a.speed_w > 0:
+            sp = y.norm(dim=3, keepdim=True)
+            wt = (1 + a.speed_w * sp / sp.median().clamp_min(1e-3)).clamp(max=4.0)
+            ew = err * (wt / wt.mean())
+        loss = (err * ew).sum(dim=(1, 2, 3)) / n
         rate = S.sum(3).mean(dim=(1, 2))                                       # hidden spikes per bin, per member
-        Gp = 2.0 * err / n
+        Gp = 2.0 * ew / n
         onehot = F.one_hot(sess, nS).to(x.dtype)                               # (B, nS)
         g_g = torch.einsum("kbtc,bs->ksc", Gp * Y / OUT_SCALE, onehot)
         g_b = torch.einsum("kbtc,bs->ksc", Gp, onehot)
@@ -183,6 +234,8 @@ class Trainer:
         GD = self.filt(self.spread(GY), adjoint=True)
         g_w2 = torch.einsum("kbth,kbtc,bs->kshc", S, GD, onehot)
         GS = torch.einsum("kbtc,kbhc->kbth", GD, W2s)
+        if a.rate_pen > 0:
+            GS = GS + a.rate_pen / (B * T)
         X = (VL - THETA) / THETA
         SG = 1.0 / ((5.0 * X.abs() + 1.0) ** 2 * THETA)                        # surrogate derivative of the spike
         ck = self.ck[:, None, :]
@@ -216,6 +269,12 @@ class Trainer:
             self.v[n].mul_(b2).addcmul_(g, g, value=1 - b2)
             lr = lr_gb if n in ("g", "b") else lr_w
             p.addcdiv_(self.m[n] / c1, (self.v[n] / c2).sqrt_().add_(eps), value=-lr)
+            if self.a.wd > 0 and n in ("w1", "wr"):
+                p.mul_(1 - lr * self.a.wd)
+            if n in self.mask:
+                p.mul_(self.mask[n])
+            if self.a.clamp_w and n in ("w1", "wr", "w2", "bias"):
+                p.clamp_(-WMAX, WMAX)
         d = min(self.a.ema, self.step_no / (9 + self.step_no))
         for n, p in self.P.items():
             self.ema[n].mul_(d).add_(p, alpha=1 - d)
@@ -230,24 +289,29 @@ def main():
         d = np.load(a.data / f"{name}.npz")
         tr, va = contiguous(d["ind_train"]), contiguous(d["ind_val"])
         assert tr[1] == va[0], "the validation block must follow the training block"
-        fit = (tr[0], va[1])                                                   # the training data
+        fit = (tr[0], va[1] if a.fit == "trainval" else tr[1])                                                   # the training data
         X = d["spikes"][:va[1]].astype(np.float32)                             # the test block is not used
         V = d["vel"][:va[1]].astype(np.float32)
         mu = np.round(V[fit[0]:fit[1]].astype(np.float64).mean(0), 8).astype(np.float32)
         sd = np.round(V[fit[0]:fit[1]].astype(np.float64).std(0), 8).astype(np.float32)
-        Vn = ((V - mu) / sd).astype(np.float32)
-        S.append({"V": V, "mu": mu, "sd": sd, "fit": fit, "va": va,
+        Vt = V
+        if a.teacher:   # distillation: only the training block's targets change; mu, sd and all scoring use the true velocity
+            assert a.fit == "train", "teacher targets exist for the training block only"
+            t = np.load(a.teacher)[f"t{len(S)}"].astype(np.float32); assert t.shape == (tr[1] - tr[0], 2), t.shape
+            Vt = V.copy(); Vt[tr[0]:tr[1]] = a.alpha * t + (1 - a.alpha) * V[tr[0]:tr[1]]
+        Vn = ((Vt - mu) / sd).astype(np.float32)
+        S.append({"V": V, "mu": mu, "sd": sd, "fit": fit, "va": va, "tr": tr,
                   "Xd": torch.from_numpy(X), "Yd": torch.from_numpy(Vn)})
     T_ = Trainer(a)
     K, nS = T_.K, T_.nS
 
-    def evaluate(P, chunk=4096, warm=256, group=64):
+    def evaluate(P, key="va", chunk=4096, warm=256, group=64):
         """R² of the float network on the validation block of every session (K, nS), and its hidden spikes per bin.
         The block runs in chunks of `chunk` bins from the reset state, each after `warm` bins of the input before it,
         `group` chunks at a time."""
         out, rates = np.zeros((K, nS)), np.zeros((K, nS))
         for i, s in enumerate(S):
-            lo, hi = s["va"]
+            lo, hi = s[key]
             starts = list(range(lo, hi, chunk))
             full = np.zeros((K, hi - lo, 2))
             rate_sum, n_seq = np.zeros(K), 0
@@ -257,13 +321,13 @@ def main():
                 idx = torch.arange(-warm, chunk)[None, :] + torch.tensor(st)[:, None]
                 valid = (idx >= max(lo - warm, 0)) & (idx < hi)
                 idx = idx.clamp(0, s["Xd"].shape[0] - 1)
-                x = (s["Xd"][idx] * valid[..., None])[None].expand(K, -1, -1, -1)
-                pred, Sp, _, _, _ = T_.forward(P, x, torch.full((len(st),), i, dtype=torch.long), False)
-                pred = pred[:, :, warm:].numpy().astype(np.float64)
+                x = (s["Xd"][idx] * valid[..., None])[None].expand(K, -1, -1, -1).to(DEV)
+                pred, Sp, _, _, _ = T_.forward(P, x, torch.full((len(st),), i, dtype=torch.long, device=DEV), False)
+                pred = pred[:, :, warm:].cpu().numpy().astype(np.float64)
                 for c, s0 in enumerate(st):
                     n = min(chunk, hi - s0)
                     full[:, s0 - lo:s0 - lo + n] = pred[:, c, :n]
-                rate_sum += Sp.sum(3).mean(dim=(1, 2)).numpy() * len(st)
+                rate_sum += Sp.sum(3).mean(dim=(1, 2)).cpu().numpy() * len(st)
                 n_seq += len(st)
             lab = s["V"][lo:hi].astype(np.float64)
             full = full * s["sd"] + s["mu"]
@@ -272,27 +336,47 @@ def main():
             rates[:, i] = rate_sum / n_seq
         return out, rates
 
-    hist = []
-    t0 = time.time()
-    for step in range(a.steps):
+    hist, start_step, spent = [], 0, 0.0
+    a.out.mkdir(parents=True, exist_ok=True)
+    state_file = a.out / "resume.pt"
+    if state_file.exists():
+        z = torch.load(state_file, map_location="cpu")
+        mv = lambda d: {n: p.to(DEV) for n, p in d.items()}
+        T_.P, T_.ema, T_.m, T_.v = mv(z["P"]), mv(z["ema"]), mv(z["m"]), mv(z["v"])
+        T_.step_no, hist, start_step, spent = z["step_no"], z["hist"], z["step"], z["spent"]
+        T_.gen.set_state(z["gen"])
+    t0 = time.time() - spent
+    cs = [int(v) for v in a.chunks_s.split(",")] if a.chunks_s else [a.chunks] * len(S)
+    for step in range(start_step, a.steps):
+        T_.grid = a.grid8 > 0 and step >= a.grid8 * a.steps
         xs, ys, idx = [], [], []
         for i, s in enumerate(S):
             lo, hi = s["fit"]
-            u = torch.rand(K, a.chunks, generator=T_.gen)
+            u = torch.rand(K, cs[i], generator=T_.gen)
+            if a.recency > 0:
+                n_ = float(hi - lo - a.L); h_ = a.recency / math.log(2.0)
+                u = (h_ * torch.log1p(u.double() * math.expm1(n_ / h_)) / n_).clamp(0, 1).to(u.dtype)
             starts = lo + (u * (hi - lo - a.L)).long()
             index = starts[:, :, None] + torch.arange(a.L)[None, None]
             xs.append(s["Xd"][index])
             ys.append(s["Yd"][index])
-            idx.append(torch.full((a.chunks,), i, dtype=torch.long))
-        x, y, sess = torch.cat(xs, 1), torch.cat(ys, 1), torch.cat(idx)
+            idx.append(torch.full((cs[i],), i, dtype=torch.long))
+        x, y, sess = torch.cat(xs, 1).to(DEV), torch.cat(ys, 1).to(DEV), torch.cat(idx).to(DEV)
         loss, rate, G = T_.grads(x, y, sess)
         lr = a.lr * (a.lr_end + (1 - a.lr_end) * 0.5 * (1 + math.cos(math.pi * step / a.steps)))
         T_.adam(G, lr)
-        if (step + 1) % LOG_EVERY == 0 or step == a.steps - 1:
+        if (step + 1) % a.eval_every == 0 or step == a.steps - 1:
             rec = {"step": step + 1, "loss": loss.tolist(), "rate": rate.tolist(), "t": time.time() - t0}
+            rec["val_r2_members"] = evaluate(T_.ema)[0].tolist()
+            if step + 1 >= 1000:
+                torch.save({"params": {n: p.cpu().clone() for n, p in T_.ema.items()}, "k1": T_.k1.cpu()}, a.out / f"snap_{step + 1}.pt")
             hist.append(rec)
             print(f"step {step + 1:5d} loss " + " ".join(f"{v:.3f}" for v in rec["loss"])
                   + f" ({time.time() - t0:.0f}s)", flush=True)
+        if (step + 1) % a.ckpt_every == 0:
+            cp = lambda d: {n: p.cpu() for n, p in d.items()}
+            torch.save({"P": cp(T_.P), "ema": cp(T_.ema), "m": cp(T_.m), "v": cp(T_.v), "step_no": T_.step_no,
+                        "hist": hist, "step": step + 1, "spent": time.time() - t0, "gen": T_.gen.get_state()}, state_file)
     P = T_.ema
     args = {k: v for k, v in vars(a).items() if k != "out"}
     args["data"] = a.data.name
@@ -302,10 +386,12 @@ def main():
     res["final"]["val"] = {"r2": r.tolist(), "mean": r.mean(1).tolist(), "spikes_per_bin": rates.tolist()}
     print("R² on the validation block (part of the training data): " + " ".join(f"{v:.4f}" for v in r.mean(1))
           + " | spikes per bin " + " ".join(f"{v:.2f}" for v in rates.mean(1)), flush=True)
+    r, rates = evaluate(P, "tr")
+    res["final"]["train"] = {"r2": r.tolist(), "mean": r.mean(1).tolist(), "spikes_per_bin": rates.tolist()}
     W1, Wr, W2, Bi = T_.quant(P)
     res["density"] = {"w1": [float((W1[k] != 0).float().mean()) for k in range(K)],
                       "wr": [float((Wr[k] != 0).float().mean()) for k in range(K)]}
-    torch.save({"params": P, "k1": T_.k1, "k2": T_.k2,
+    torch.save({"params": {n: p.cpu() for n, p in P.items()}, "k1": T_.k1.cpu(), "k2": T_.k2.cpu(),
                 "norm": [{"mu": torch.from_numpy(s["mu"]), "sd": torch.from_numpy(s["sd"])} for s in S]},
                a.out / "model.pt")
     with open(a.out / "result.json", "w") as f:

@@ -18,24 +18,28 @@ export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1   # same arith
 export ATEN_CPU_CAPABILITY=avx2 MKL_CBWR=AVX2 MKL_ENABLE_INSTRUCTIONS=AVX2
 export ONEDNN_MAX_CPU_ISA=AVX2 OPENBLAS_CORETYPE=Haswell
 SESSIONS="indy_20160622_01 indy_20160630_01 indy_20170131_02"
-K2=4,6,8                                     # leak shifts of the three read-out integrators (training and circuit)
-# the networks: 3 members of 80 LIF neurons with leak shifts 4, 5 and 6 (one per third of a member), 3000 training
-# steps on chunks of 512 bins; the seeds are chosen by test score (README.md)
-TRAIN=(--seeds 401,402,403 --H 80 --k1 4,5,6 --k2 "$K2" --steps 3000 --L 512 --chunks 11)
-# the circuit: 14-bit membranes, output high-pass with shift 11; the read-out (ridge penalty 1.0 per bin) is also
-# fitted to rest on a silent input (5000 bins, weight 10 each)
-# W1 and Wr are rounded to multiples of 8 before the read-out fit; the read-out range is chosen on the training data
+K2=4,6,8                                     # leak shifts of the spiking read-out integrators (training and circuit)
+# the spiking network: 3 members of 80 LIF neurons with leak shifts 4, 5 and 6 (one per third of a member), 3000
+# steps, recency-weighted chunks (half-life 120000 bins), weights kept in range, weight decay 3e-4, event-drop copies 0.3
+TRAIN=(--seeds 801,802,803 --H 80 --k1 4,5,6 --k2 "$K2" --steps 3000 --L 512 --chunks 11 --fit trainval
+       --recency 120000 --clamp_w --wd 3e-4 --aug 0.3)
+# the circuit: 14-bit membranes; the spiking read-out is fitted once more below, jointly with the filter network
 EXPORT=(--k2 "$K2" --lam 1.0 --hp 11 --v_bits 14 --null_bins 5000 --null_weight 10
         --round_to 8 --clips 1,.7,.5,.35,.25,.18,.125)
+FB_SEED=11                                   # the filter network's seed
+export SNN_DEVICE=cpu FB_DEVICE=cpu
 case "${1:-}" in
   train)
-    D="${2:?usage: run_pipeline.sh train <data_dir>}"
+    D="$(cd "${2:?usage: run_pipeline.sh train <data_dir>}" && pwd)"
     mkdir -p "$B/models/raw"
     "$PY" "$B/pipeline/snn_train.py" --data "$D" --out "$B/models/raw" "${TRAIN[@]}"
-    "$PY" "$B/pipeline/export.py" "$B/models/raw/model.pt" "$D" "$B/models" "${EXPORT[@]}" ;;
+    "$PY" "$B/pipeline/export.py" "$B/models/raw/model.pt" "$D" "$B/models" "${EXPORT[@]}"
+    FB_DATA="$D" FIT=trainval OUT="$B/models/raw" "$PY" "$B/pipeline/train_fb.py" "$FB_SEED"
+    cp "$B/models/raw/fbB_s$FB_SEED.npz" "$B/models/fb.npz"
+    "$PY" "$B/pipeline/fit_joint.py" "$D" "$B/models" ;;
   generate)
     S="${2:?usage: run_pipeline.sh generate <session>}"
-    "$PY" "$B/pipeline/gen_rtl.py" "$B/models/$S/model.npz" "$B/rtl/gen/$S" --rom cells
+    "$PY" "$B/pipeline/gen_hyb.py" "$B/models/$S/hybrid.npz" "$B/rtl/gen/$S"
     "$PY" "$B/pipeline/update_submission.py" "$B/submission.json" "$S" "$B/rtl/gen/$S/affine.json" ;;
   all)
     "$0" train "${2:?usage: run_pipeline.sh all <data_dir>}"
